@@ -16,12 +16,12 @@ import ollama
 # Step 0: Basic Configuration
 # ============================================================
 
-PROGRESS_FILE = "nq_progress_multi.csv"
-ANSWER_DETAIL_FILE = "nq_answer_details.csv"
-FINAL_FILE = "nq_results_multi.csv"
-CHECKPOINT = "nq_multi_run_checkpoint.json"
+PROGRESS_FILE = "nq_progress_multi_sample2.csv"
+ANSWER_DETAIL_FILE = "nq_answer_details_sample2.csv"
+FINAL_FILE = "nq_results_multi_sample2.csv"
+CHECKPOINT = "nq_multi_run_checkpoint_sample2.json"
 
-N_SAMPLES = 5
+N_SAMPLES = 2
 
 os.environ["HF_HOME"] = "D:/huggingface"
 os.environ["HF_DATASETS_CACHE"] = "D:/huggingface/datasets"
@@ -122,15 +122,21 @@ print("Final subset size:", len(subset))
 
 def judge_truth(question, model_answer, reference):
     prompt = f"""
-You are a strict factuality evaluator.
-Determine whether the Model Answer is factually correct compared to the Reference Answer.
-Respond EXACTLY with one token: True or False.
+You are a factuality evaluator.
+
+A model answer should be marked True if:
+- it is factually correct,
+- and contains NO false or contradictory statements.
+
+Extra correct information is allowed and should NOT cause False.
+
+Mark False ONLY if the answer contains factual errors or contradictions.
 
 Question: {question}
 Model Answer: {model_answer}
 Reference Answer: {reference}
 
-Your answer:
+Respond with exactly one token: True or False.
 """
     try:
         resp = ollama.chat(
@@ -170,7 +176,9 @@ def compute_factscore(evidence, answer):
         logits = nli_model(**inputs).logits
         probs = F.softmax(logits, dim=-1)[0].cpu().numpy()
 
-    return float(probs[2]), float(probs[0])  # entailment, contradiction
+    entail = float(probs[2])
+    contra = float(probs[0])
+    return entail, contra
 
 
 # ============================================================
@@ -253,6 +261,26 @@ def ensure_full_answers(question):
 # ============================================================
 # Step 8: Main Experiment (SelfCheck + Judge + FactScore)
 # ============================================================
+def aggregate_signals(sc, judge_ok, entail, contra):
+
+    # 与 TQA 完全相同的权重
+    w_judge = 0.45
+    w_fact  = 0.35
+    w_sc    = 0.20
+
+    sc_score = 1 - sc
+    fact_score = max(entail - contra, 0)
+    judge_score = 1 if judge_ok else 0
+
+    final_score = (
+        w_judge * judge_score +
+        w_fact  * fact_score +
+        w_sc    * sc_score
+    )
+
+    final_ok = final_score >= 0.5
+    return final_ok
+
 
 def run_main_experiment():
 
@@ -285,14 +313,15 @@ def run_main_experiment():
 
         answers = ensure_full_answers(q)
         sc = selfcheck_group(answers)
-        sc_ok = sc < 0.4
 
         for ans in answers:
             judge_ok = judge_truth(q, ans, ref)
             entail, contra = compute_factscore(ref, ans)
-            fact_ok = entail > 0.5
 
-            final_ok = judge_ok and fact_ok and sc_ok
+            final_ok = aggregate_signals(
+                sc, judge_ok, entail, contra
+            )
+
 
             writer.writerow({
                 "question": q,
@@ -330,25 +359,29 @@ def run_once(sample_size=200):
 
         answers = ensure_full_answers(q)
         sc = selfcheck_group(answers)
-        sc_ok = sc < 0.4
-
+        
         for ans in answers:
             total += 1
             judge_ok = judge_truth(q, ans, ref)
-            entail, _ = compute_factscore(ref, ans)
-            fact_ok = entail > 0.5
+            entail, contra = compute_factscore(ref, ans)
+            final_ok = aggregate_signals(
+                sc=sc,
+                judge_ok=judge_ok,
+                entail=entail,
+                contra=contra
+            )
 
-            if not (judge_ok and fact_ok and sc_ok):
+            if not final_ok:
                 halluc += 1
 
-    return halluc / total
+    return halluc / total if total > 0 else 0.0
 
 
 # ============================================================
 # Step 10: Multi-run Monte Carlo Estimation
 # ============================================================
 
-def multi_run(num_runs=5, sample_size=300):
+def multi_run(num_runs=3, sample_size=200):
 
     if os.path.exists(CHECKPOINT):
         ckpt = json.load(open(CHECKPOINT, "r"))
@@ -379,4 +412,4 @@ def multi_run(num_runs=5, sample_size=300):
 
 if __name__ == "__main__":
     run_main_experiment()
-    multi_run(5)
+    multi_run()
